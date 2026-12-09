@@ -1132,6 +1132,9 @@ struct ResourceIdentity<T> {
     _phantom: PhantomData<T>,
 }
 
+/// How many resets of its encoder a cached framebuffer survives without being used.
+const FRAMEBUFFER_KEEP: u64 = 8;
+
 #[derive(Clone, Eq, Hash, PartialEq)]
 struct FramebufferKey {
     raw_pass: vk::RenderPass,
@@ -1210,7 +1213,13 @@ pub struct CommandEncoder {
     /// the given pool & location.
     end_of_pass_timer_query: Option<(vk::QueryPool, u32)>,
 
-    framebuffers: FastHashMap<FramebufferKey, vk::Framebuffer>,
+    /// Framebuffers kept across resets, each with the reset count at its last use. A key holds
+    /// its views' identities, so an entry whose views are gone never matches again; it is
+    /// destroyed once it has gone [`FRAMEBUFFER_KEEP`] resets unused. Creating and destroying
+    /// every pass's framebuffer on every reset costs some drivers (Adreno) a kernel call each.
+    framebuffers: FastHashMap<FramebufferKey, (vk::Framebuffer, u64)>,
+    /// How many times [`crate::CommandEncoder::reset_all`] has run.
+    resets: u64,
     temp_texture_views: FastHashMap<TempTextureViewKey, IdentifiedTextureView>,
 
     counters: Arc<wgt::HalCounters>,
@@ -1237,7 +1246,7 @@ impl Drop for CommandEncoder {
             self.device.raw.destroy_command_pool(self.raw, None);
         }
 
-        for (_, fb) in self.framebuffers.drain() {
+        for (_, (fb, _)) in self.framebuffers.drain() {
             unsafe { self.device.raw.destroy_framebuffer(fb, None) };
         }
 
