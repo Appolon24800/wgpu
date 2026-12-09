@@ -170,8 +170,12 @@ impl super::CommandEncoder {
         &mut self,
         key: super::FramebufferKey,
     ) -> Result<vk::Framebuffer, crate::DeviceError> {
+        let resets = self.resets;
         Ok(match self.framebuffers.entry(key) {
-            Entry::Occupied(e) => *e.get(),
+            Entry::Occupied(mut e) => {
+                e.get_mut().1 = resets;
+                e.get().0
+            }
             Entry::Vacant(e) => {
                 let super::FramebufferKey {
                     raw_pass,
@@ -188,7 +192,7 @@ impl super::CommandEncoder {
                     .attachments(attachment_views);
 
                 let raw = unsafe { self.device.raw.create_framebuffer(&vk_info, None).unwrap() };
-                *e.insert(raw)
+                e.insert((raw, resets)).0
             }
         })
     }
@@ -302,10 +306,18 @@ impl crate::CommandEncoder for super::CommandEncoder {
         self.free
             .extend(cmd_bufs.into_iter().map(|cmd_buf| cmd_buf.raw));
         self.free.append(&mut self.discarded);
-        // Delete framebuffers from the framebuffer cache
-        for (_, framebuffer) in self.framebuffers.drain() {
-            unsafe { self.device.raw.destroy_framebuffer(framebuffer, None) };
-        }
+        // Every command buffer of this encoder has finished, so any framebuffer may go. Keep
+        // the ones still in use: a key only matches while its views are alive.
+        self.resets += 1;
+        let resets = self.resets;
+        let device = &self.device;
+        self.framebuffers.retain(|_, &mut (framebuffer, used)| {
+            let keep = resets - used <= super::FRAMEBUFFER_KEEP;
+            if !keep {
+                unsafe { device.raw.destroy_framebuffer(framebuffer, None) };
+            }
+            keep
+        });
         let _ = unsafe {
             self.device
                 .raw
