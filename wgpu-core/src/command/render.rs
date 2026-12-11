@@ -2263,7 +2263,155 @@ impl RenderPass {
     }
 }
 
+/// What a recorded render pass still needs before the commands it recorded may run, and what
+/// recording it gathered for after them.
+struct PassNeeds<'a> {
+    /// Every resource the pass uses, with how.
+    scope: UsageScope<'a>,
+    /// Surfaces the pass reads that an earlier pass of the command buffer discarded.
+    fixups: SurfacesInDiscardState,
+    /// Queries the pass uses that have to be reset first.
+    resets: QueryResetMap,
+    /// What indirect draw validation collected from the pass.
+    batcher: crate::indirect_validation::DrawBatcher,
+}
+
 pub(super) fn encode_render_pass(
+    parent_state: &mut EncodingState<InnerCommandEncoder>,
+    base: BasePass<ArcRenderCommand, Infallible>,
+    color_attachments: ColorAttachments<Arc<TextureView>>,
+    depth_stencil_attachment: Option<ResolvedRenderPassDepthStencilAttachment<Arc<TextureView>>>,
+    timestamp_writes: Option<PassTimestampWrites>,
+    occlusion_query_set: Option<Arc<QuerySet>>,
+    multiview_mask: Option<NonZeroU32>,
+) -> Result<(), RenderPassError> {
+    if super::merge_passes() && shares_buffer(&base, &timestamp_writes, &occlusion_query_set) {
+        return encode_render_pass_shared(
+            parent_state,
+            base,
+            color_attachments,
+            depth_stencil_attachment,
+            multiview_mask,
+        );
+    }
+    let needs = record_render_pass(
+        parent_state.device,
+        parent_state,
+        base,
+        color_attachments,
+        depth_stencil_attachment,
+        timestamp_writes,
+        occlusion_query_set,
+        multiview_mask,
+        false,
+    )?;
+    finish_render_pass(parent_state, needs, true)
+}
+
+/// Whether the pass can go on recording in the command buffer already open. A pass keeps a
+/// command buffer of its own when it writes a query, replays a bundle or draws meshes, which
+/// bring work of their own.
+fn shares_buffer(
+    base: &BasePass<ArcRenderCommand, Infallible>,
+    timestamp_writes: &Option<PassTimestampWrites>,
+    occlusion_query_set: &Option<Arc<QuerySet>>,
+) -> bool {
+    timestamp_writes.is_none()
+        && occlusion_query_set.is_none()
+        && base.commands.iter().all(|command| {
+            matches!(
+                command,
+                ArcRenderCommand::SetBindGroup { .. }
+                    | ArcRenderCommand::SetPipeline(_)
+                    | ArcRenderCommand::SetIndexBuffer { .. }
+                    | ArcRenderCommand::SetVertexBuffer { .. }
+                    | ArcRenderCommand::SetBlendConstant(_)
+                    | ArcRenderCommand::SetStencilReference(_)
+                    | ArcRenderCommand::SetViewport { .. }
+                    | ArcRenderCommand::SetScissor(_)
+                    | ArcRenderCommand::SetImmediate { .. }
+                    | ArcRenderCommand::Draw { .. }
+                    | ArcRenderCommand::DrawIndexed { .. }
+                    | ArcRenderCommand::DrawIndirect { .. }
+                    | ArcRenderCommand::MultiDrawIndirectCount { .. }
+                    | ArcRenderCommand::PushDebugGroup { .. }
+                    | ArcRenderCommand::PopDebugGroup
+                    | ArcRenderCommand::InsertDebugMarker { .. }
+            )
+        })
+}
+
+/// Records the pass onto the command buffer already being recorded, with what it needs before
+/// it first. A pass only reveals the transitions it needs while it is recorded, so it is read
+/// once first, without recording anything and against trackers of its own, and what the reading
+/// found is laid down before the pass is recorded for real. Both runs see the same commands, so
+/// they ask for the same thing.
+fn encode_render_pass_shared(
+    parent_state: &mut EncodingState<InnerCommandEncoder>,
+    base: BasePass<ArcRenderCommand, Infallible>,
+    color_attachments: ColorAttachments<Arc<TextureView>>,
+    depth_stencil_attachment: Option<ResolvedRenderPassDepthStencilAttachment<Arc<TextureView>>>,
+    multiview_mask: Option<NonZeroU32>,
+) -> Result<(), RenderPassError> {
+    let read = {
+        let silent = parent_state.raw_encoder.begin_silent();
+        let mut buffer_memory_actions = Vec::new();
+        let mut texture_memory_actions =
+            CommandBufferTextureMemoryActions::reading_like(parent_state.texture_memory_actions);
+        let mut as_actions = Vec::new();
+        let mut temp_resources = Vec::new();
+        let mut query_set_writes = Default::default();
+        let mut deferred_query_set_resolves = Vec::new();
+        let mut reading = EncodingState {
+            device: parent_state.device,
+            raw_encoder: parent_state.raw_encoder,
+            tracker: parent_state.tracker,
+            buffer_memory_init_actions: &mut buffer_memory_actions,
+            texture_memory_actions: &mut texture_memory_actions,
+            as_actions: &mut as_actions,
+            temp_resources: &mut temp_resources,
+            indirect_draw_validation_resources: parent_state.indirect_draw_validation_resources,
+            snatch_guard: parent_state.snatch_guard,
+            debug_scope_depth: &mut 0,
+            query_set_writes: &mut query_set_writes,
+            deferred_query_set_resolves: &mut deferred_query_set_resolves,
+        };
+        let read = record_render_pass(
+            parent_state.device,
+            &mut reading,
+            base.clone(),
+            color_attachments.clone(),
+            depth_stencil_attachment.clone(),
+            None,
+            None,
+            multiview_mask,
+            false,
+        );
+        parent_state.raw_encoder.end_silent(silent);
+        read
+    };
+    let needs = read?;
+    finish_render_pass(parent_state, needs, false)?;
+    record_render_pass(
+        parent_state.device,
+        parent_state,
+        base,
+        color_attachments,
+        depth_stencil_attachment,
+        None,
+        None,
+        multiview_mask,
+        true,
+    )
+    .map(|_| ())
+}
+
+/// Records the pass. With `shared`, the pass goes on recording in the command buffer already
+/// open and leaves it open; otherwise it closes the one open and takes one of its own, since
+/// what it needs before it is recorded later and put in front of it.
+#[allow(clippy::too_many_arguments)]
+fn record_render_pass<'needs>(
+    device: &'needs Arc<Device>,
     parent_state: &mut EncodingState<InnerCommandEncoder>,
     mut base: BasePass<ArcRenderCommand, Infallible>,
     color_attachments: ColorAttachments<Arc<TextureView>>,
@@ -2273,26 +2421,32 @@ pub(super) fn encode_render_pass(
     mut timestamp_writes: Option<PassTimestampWrites>,
     occlusion_query_set: Option<Arc<QuerySet>>,
     multiview_mask: Option<NonZeroU32>,
-) -> Result<(), RenderPassError> {
+    shared: bool,
+) -> Result<PassNeeds<'needs>, RenderPassError> {
     let pass_scope = PassErrorScope::Pass;
-
-    let device = parent_state.device;
 
     let mut indirect_draw_validation_batcher = crate::indirect_validation::DrawBatcher::new();
 
     // We automatically keep extending command buffers over time, and because
     // we want to insert a command buffer _before_ what we're about to record,
     // we need to make sure to close the previous one.
-    parent_state
-        .raw_encoder
-        .close_if_open()
-        .map_pass_err(pass_scope)?;
-    let raw_encoder = parent_state
-        .raw_encoder
-        .open_pass(base.label.as_deref())
-        .map_pass_err(pass_scope)?;
+    let raw_encoder = if shared {
+        parent_state
+            .raw_encoder
+            .open_if_closed()
+            .map_pass_err(pass_scope)?
+    } else {
+        parent_state
+            .raw_encoder
+            .close_if_open()
+            .map_pass_err(pass_scope)?;
+        parent_state
+            .raw_encoder
+            .open_pass(base.label.as_deref())
+            .map_pass_err(pass_scope)?
+    };
 
-    let (scope, pending_discard_init_fixups, mut pending_query_resets) = {
+    let needs = {
         let mut pending_query_resets = QueryResetMap::new();
         let mut pending_discard_init_fixups = SurfacesInDiscardState::new();
 
@@ -2685,20 +2839,48 @@ pub(super) fn encode_render_pass(
 
         let pending_discard_init_fixups = state.pass.pending_discard_init_fixups;
 
-        parent_state.raw_encoder.close().map_pass_err(pass_scope)?;
-        (trackers, pending_discard_init_fixups, pending_query_resets)
+        if !shared {
+            parent_state.raw_encoder.close().map_pass_err(pass_scope)?;
+        }
+
+        PassNeeds {
+            scope: trackers,
+            fixups: pending_discard_init_fixups,
+            resets: pending_query_resets,
+            batcher: indirect_draw_validation_batcher,
+        }
     };
 
+    Ok(needs)
+}
+
+/// Lays down what the recorded pass needs before it runs, into the command buffer open for it.
+/// With `close`, that is a command buffer of its own, which goes in front of the pass.
+fn finish_render_pass(
+    parent_state: &mut EncodingState<InnerCommandEncoder>,
+    PassNeeds {
+        scope,
+        fixups: pending_discard_init_fixups,
+        resets: mut pending_query_resets,
+        batcher: indirect_draw_validation_batcher,
+    }: PassNeeds<'_>,
+    close: bool,
+) -> Result<(), RenderPassError> {
+    let pass_scope = PassErrorScope::Pass;
+    let device = parent_state.device;
     let encoder = &mut parent_state.raw_encoder;
     let tracker = &mut parent_state.tracker;
 
     {
-        let transit = encoder
-            .open_pass(hal_label(
+        let transit = if close {
+            encoder.open_pass(hal_label(
                 Some("(wgpu internal) Pre Pass"),
                 device.instance_flags,
             ))
-            .map_pass_err(pass_scope)?;
+        } else {
+            encoder.open_if_closed()
+        }
+        .map_pass_err(pass_scope)?;
 
         // If this pass reads any surfaces that were discarded by a previous
         // pass in the same command buffer, initialize them.
@@ -2741,7 +2923,9 @@ pub(super) fn encode_render_pass(
         unsafe { transit.encode_deferred_multi_draws() };
     }
 
-    encoder.close_and_swap().map_pass_err(pass_scope)?;
+    if close {
+        encoder.close_and_swap().map_pass_err(pass_scope)?;
+    }
 
     Ok(())
 }

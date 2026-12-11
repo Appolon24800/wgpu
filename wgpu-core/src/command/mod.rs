@@ -25,6 +25,7 @@ mod ray_tracing_pass;
 mod ray_tracing_pass_commands;
 mod render;
 mod render_command;
+mod silent;
 mod timestamp_writes;
 mod transfer;
 mod transition_resources;
@@ -573,6 +574,34 @@ impl EncodingApi {
     }
 }
 
+/// What [`InnerCommandEncoder::begin_silent`] took, for [`InnerCommandEncoder::end_silent`].
+pub(crate) struct SilentRecording {
+    /// The encoder the reading set aside.
+    real: Box<dyn hal::DynCommandEncoder>,
+    buffers: usize,
+    open: bool,
+}
+
+/// Whether the render passes of a command buffer go on recording in one native command buffer.
+/// A driver can charge for each one it is handed at once: the renderer of a phone app paid
+/// 4.4 ms of an 18 ms frame for 137 of them. `WGPU_MERGE_PASSES=1` asks for it elsewhere, to
+/// check it under a validation layer.
+fn merge_passes() -> bool {
+    if cfg!(target_os = "android") {
+        return true;
+    }
+    #[cfg(feature = "std")]
+    {
+        static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ENABLED
+            .get_or_init(|| std::env::var_os("WGPU_MERGE_PASSES").is_some_and(|value| value != "0"))
+    }
+    #[cfg(not(feature = "std"))]
+    {
+        false
+    }
+}
+
 /// A raw [`CommandEncoder`][rce], and the raw [`CommandBuffer`][rcb]s built from it.
 ///
 /// Each wgpu-core [`CommandBuffer`] owns an instance of this type, which is
@@ -784,6 +813,31 @@ impl InnerCommandEncoder {
         }
 
         Ok(self.raw.as_mut())
+    }
+
+    /// Has the encoder record nothing until [`Self::end_silent`], so a pass can be read once
+    /// for what it needs before it is recorded. Nothing the reading closes stays closed.
+    pub(crate) fn begin_silent(&mut self) -> SilentRecording {
+        let mut silent: Box<dyn hal::DynCommandEncoder> = Box::new(silent::SilentEncoder);
+        mem::swap(&mut *self.raw, &mut silent);
+        SilentRecording {
+            real: silent,
+            buffers: self.list.len(),
+            open: self.is_open,
+        }
+    }
+
+    /// Ends what [`Self::begin_silent`] started, with the encoder where the reading found it.
+    pub(crate) fn end_silent(&mut self, silent: SilentRecording) {
+        let SilentRecording {
+            mut real,
+            buffers,
+            open,
+        } = silent;
+        mem::swap(&mut *self.raw, &mut real);
+        drop(real);
+        self.list.truncate(buffers);
+        self.is_open = open;
     }
 
     /// Begin recording a new command buffer for a render or compute pass, with

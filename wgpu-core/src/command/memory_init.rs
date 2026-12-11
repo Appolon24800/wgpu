@@ -62,6 +62,16 @@ impl CommandBufferTextureMemoryActions {
         self.discards.push(discard);
     }
 
+    /// A tracker that knows of the same discarded surfaces as `other` and of nothing else, to
+    /// read a pass ahead of recording it: a pass finds the fix-ups it needs by what was discarded
+    /// before it.
+    pub(crate) fn reading_like(other: &Self) -> Self {
+        Self {
+            init_actions: Vec::new(),
+            discards: other.discards.clone(),
+        }
+    }
+
     /// Registers a [`TextureInitTrackerAction`].
     ///
     /// Returns previously discarded surfaces that need to be initialized
