@@ -264,6 +264,8 @@ impl hal::DynCommandEncoder for SilentEncoder {
     ) {
     }
 
+    unsafe fn encode_deferred_multi_draws(&mut self) {}
+
     unsafe fn begin_compute_pass(
         &mut self,
         _desc: &hal::ComputePassDescriptor<dyn hal::DynQuerySet>,
@@ -290,6 +292,16 @@ impl hal::DynCommandEncoder for SilentEncoder {
     unsafe fn trace_rays(
         &mut self,
         _count: [u32; 3],
+        _ray_generation_group_data: hal::PipelineGroupData<dyn hal::DynBuffer>,
+        _miss_group_data: hal::PipelineGroupData<dyn hal::DynBuffer>,
+        _intersection_group_data: hal::PipelineGroupData<dyn hal::DynBuffer>,
+    ) {
+    }
+
+    unsafe fn trace_rays_indirect(
+        &mut self,
+        _buffer: &dyn hal::DynBuffer,
+        _offset: wgt::BufferAddress,
         _ray_generation_group_data: hal::PipelineGroupData<dyn hal::DynBuffer>,
         _miss_group_data: hal::PipelineGroupData<dyn hal::DynBuffer>,
         _intersection_group_data: hal::PipelineGroupData<dyn hal::DynBuffer>,
